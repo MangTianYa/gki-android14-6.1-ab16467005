@@ -1,0 +1,103 @@
+name: Build Android 14 GKI 6.1.172 (ab16467005)
+
+on:
+  workflow_dispatch:
+    inputs:
+      lto:
+        description: "LTO mode (full = stock GKI, thin = faster CI, none = fastest)"
+        type: choice
+        default: thin
+        options:
+          - thin
+          - full
+          - none
+      kmi_strict:
+        description: "Enforce strict KMI symbol list check (set false if adding KSU/custom patches)"
+        type: boolean
+        default: true
+      build_number:
+        description: "BUILD_NUMBER stamp (default: 16467005)"
+        type: string
+        default: "16467005"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Free disk space on runner
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+            /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/swift
+          sudo docker image prune --all --force || true
+          df -h
+
+      - name: Install dependencies and repo tool
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends git curl python3 rsync bc cpio flex bison libssl-dev
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/.local/bin/repo"
+          chmod a+x "$HOME/.local/bin/repo"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Checkout kernel source from this repository
+        uses: actions/checkout@v4
+        with:
+          path: workspace/common
+          fetch-depth: 1
+
+      - name: Sync exact Google GKI toolchains from manifest_16467005.xml
+        run: |
+          set -euo pipefail
+          cd workspace
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git config --global color.ui false
+
+          # Prepare a toolchain-only manifest (exclude kernel/common since we checked out this repo into common/)
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          tree = ET.parse("common/manifest_16467005.xml")
+          root = tree.getroot()
+          for proj in list(root.findall("project")):
+              if proj.get("path") == "common":
+                  root.remove(proj)
+          for sp in list(root.findall("superproject")):
+              root.remove(sp)
+          tree.write("/tmp/toolchains_16467005.xml", encoding="UTF-8", xml_declaration=True)
+          PY
+
+          repo init -u https://android.googlesource.com/kernel/manifest -b common-android14-6.1-2026-06 --depth=1
+          cp /tmp/toolchains_16467005.xml .repo/manifests/toolchains_16467005.xml
+          repo init -m toolchains_16467005.xml
+          repo sync -c --no-tags --no-clone-bundle --force-sync -j"$(nproc)"
+          df -h
+
+      - name: Build GKI kernel_aarch64 with Kleaf (Bazel)
+        run: |
+          set -euo pipefail
+          cd workspace
+          export BUILD_NUMBER="${{ inputs.build_number }}"
+          EXTRA_FLAGS="--lto=${{ inputs.lto }}"
+          if [ "${{ inputs.kmi_strict }}" = "false" ]; then
+            EXTRA_FLAGS="$EXTRA_FLAGS --nokmi_symbol_list_strict_mode"
+          fi
+          echo "Running: tools/bazel run --config=stamp $EXTRA_FLAGS //common:kernel_aarch64_dist -- --destdir=out/dist"
+          tools/bazel run --config=stamp $EXTRA_FLAGS //common:kernel_aarch64_dist -- --destdir=out/dist
+
+          mkdir -p out/artifacts
+          for f in Image Image.gz Image.lz4 boot.img boot-gz.img boot-lz4.img vmlinux.symvers System.map; do
+            if [ -f "out/dist/$f" ]; then
+              cp "out/dist/$f" out/artifacts/
+            fi
+          done
+          (cd out/artifacts && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: Upload GKI build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gki-6.1.172-ab${{ inputs.build_number }}-${{ inputs.lto }}
+          path: workspace/out/artifacts/*
+          retention-days: 14
