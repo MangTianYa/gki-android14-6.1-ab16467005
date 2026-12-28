@@ -19,6 +19,14 @@ on:
         description: "BUILD_NUMBER stamp (default: 16467005)"
         type: string
         default: "16467005"
+      ak3_image:
+        description: "Kernel image format packaged into AnyKernel3 zip (Nothing A069 stock uses Image.gz)"
+        type: choice
+        default: Image.gz
+        options:
+          - Image.gz
+          - Image
+          - Image.lz4
 
 jobs:
   build:
@@ -36,7 +44,7 @@ jobs:
       - name: Install dependencies and repo tool
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends git curl python3 rsync bc cpio flex bison libssl-dev
+          sudo apt-get install -y --no-install-recommends git curl python3 rsync bc cpio flex bison libssl-dev zip unzip
           mkdir -p "$HOME/.local/bin"
           curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/.local/bin/repo"
           chmod a+x "$HOME/.local/bin/repo"
@@ -56,7 +64,6 @@ jobs:
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
           git config --global color.ui false
 
-          # Prepare a toolchain-only manifest (exclude kernel/common since we checked out this repo into common/)
           python3 - <<'PY'
           import xml.etree.ElementTree as ET
           tree = ET.parse("common/manifest_16467005.xml")
@@ -69,9 +76,9 @@ jobs:
           tree.write("/tmp/toolchains_16467005.xml", encoding="UTF-8", xml_declaration=True)
           PY
 
-          repo init -u https://android.googlesource.com/kernel/manifest -b common-android14-6.1-2026-06 --depth=1
+          repo init -u https://android.googlesource.com/kernel/manifest -b common-android14-6.1-2026-06 --depth=1 --no-use-superproject
           cp /tmp/toolchains_16467005.xml .repo/manifests/toolchains_16467005.xml
-          repo init -m toolchains_16467005.xml
+          repo init -m toolchains_16467005.xml --depth=1 --no-use-superproject
           repo sync -c --no-tags --no-clone-bundle --force-sync -j"$(nproc)"
           df -h
 
@@ -93,9 +100,85 @@ jobs:
               cp "out/dist/$f" out/artifacts/
             fi
           done
+
+      - name: Package flashable AnyKernel3 zip
+        run: |
+          set -euo pipefail
+          cd workspace
+          AK3_IMG="${{ inputs.ak3_image }}"
+          AK3_NAME="AnyKernel3-6.1.172-ab${{ inputs.build_number }}-${{ inputs.lto }}.zip"
+          SHORT_SHA="$(git -C common rev-parse --short=12 HEAD)"
+
+          rm -rf AnyKernel3
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          rm -rf AnyKernel3/.git AnyKernel3/.github AnyKernel3/README.md AnyKernel3/modules AnyKernel3/patch AnyKernel3/ramdisk
+
+          python3 - "$SHORT_SHA" "${{ inputs.build_number }}" "${{ inputs.lto }}" <<'PY'
+          import sys
+          short_sha, build_num, lto = sys.argv[1:4]
+          script = f"""### AnyKernel3 Ramdisk Mod Script
+          ## osm0sis @ xda-developers
+
+          ### AnyKernel setup
+          # global properties
+          properties() {{ '
+          kernel.string=Android 14 GKI 6.1.172-ab{build_num} ({short_sha}, lto={lto})
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=
+          device.name2=
+          device.name3=
+          device.name4=
+          device.name5=
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }} # end properties
+
+          ### AnyKernel install
+          # boot shell variables (Android 14 GKI boot header v4, ramdisk in init_boot)
+          BLOCK=boot;
+          IS_SLOT_DEVICE=auto;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          # import functions/variables and setup patching - see for reference (DO NOT REMOVE)
+          . tools/ak3-core.sh;
+
+          # boot install (skip ramdisk unpack/repack for GKI boot partition)
+          split_boot;
+          flash_boot;
+          ## end boot install
+          """
+          import textwrap
+          with open("AnyKernel3/anykernel.sh", "w", newline="\n") as f:
+              f.write(textwrap.dedent(script))
+          PY
+          chmod 755 AnyKernel3/anykernel.sh
+          cat AnyKernel3/anykernel.sh
+
+          cp "out/dist/${AK3_IMG}" "AnyKernel3/${AK3_IMG}"
+
+          mkdir -p out/ak3
+          (cd AnyKernel3 && zip -r9 "../out/ak3/${AK3_NAME}" .)
+          cp "out/ak3/${AK3_NAME}" "out/artifacts/${AK3_NAME}"
+
+          echo "=== AnyKernel3 zip contents ==="
+          unzip -l "out/ak3/${AK3_NAME}"
+          echo "=== SHA256SUMS ==="
           (cd out/artifacts && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
-      - name: Upload GKI build artifacts
+      - name: Upload AnyKernel3 flashable zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: AnyKernel3-6.1.172-ab${{ inputs.build_number }}-${{ inputs.lto }}
+          path: workspace/out/ak3/*.zip
+          retention-days: 30
+
+      - name: Upload full GKI build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: gki-6.1.172-ab${{ inputs.build_number }}-${{ inputs.lto }}
